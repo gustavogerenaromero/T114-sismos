@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="fondo">#FF121513</color>
+    <color name="panel">#FF1B1F1C</color>
+    <color name="linea">#FF2C322D</color>
+    <color name="texto">#FFE5E9E5</color>
+    <color name="tenue">#FF949D97</color>
+    <color name="verde">#FF1F9D55</color>
+    <color name="rojo">#FFD93A2B</color>
+    <color name="azul">#FF2F6FD1</color>
+    <color name="pcb">#FF14331F</color>
+    <color name="tft">#FF05080A</color>
+    <color name="tft_alarma">#FF3A0904</color>
+    <color name="tft_texto">#FFE8F1FF</color>
+    <color name="tft_tenue">#FF6F7E8C</color>
+    <color name="tft_ok">#FF40E08A</color>
+    <color name="tft_mal">#FFFF4433</color>
+</resources>
