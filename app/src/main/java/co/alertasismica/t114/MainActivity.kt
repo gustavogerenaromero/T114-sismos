@@ -173,6 +173,7 @@ class MainActivity : Activity(), AlertaService.Oyente {
 
         when {
             alerta != null && respuesta == null -> {
+                tvChica.setTextColor(getColor(R.color.tft_tenue))
                 val simulacro = if (alerta.optString("t") == "prueba") "SIMULACRO · " else ""
                 tvChica.text = simulacro + alerta.optString("hora")
                 tvGrande.text = "SISMO M${alerta.optString("mag")}"
@@ -181,12 +182,23 @@ class MainActivity : Activity(), AlertaService.Oyente {
             }
             respuesta != null -> {
                 val bien = respuesta == "bien"
-                tvChica.text = "REPORTE ENVIADO"
+                val aviso = s?.aviso
+                tvChica.text = if (aviso != null) "RECIBIDO ✓ ${s?.avisoHora ?: ""}" else "ENVIANDO REPORTE…"
+                tvChica.setTextColor(getColor(if (aviso != null) R.color.tft_ok else R.color.tft_tenue))
                 tvGrande.text = if (bien) "ESTOY BIEN" else "PIDO AYUDA"
                 tvGrande.setTextColor(getColor(if (bien) R.color.tft_ok else R.color.tft_mal))
-                tvMedia.text = alerta?.let { "SISMO M${it.optString("mag")} · ${it.optString("km")} km" } ?: ""
+                tvMedia.text = (aviso ?: "Esperando confirmación") +
+                    "\nUbicación: ${s?.ubicacionEnviada ?: "-"}"
+            }
+            s?.aviso != null -> {
+                tvChica.text = "MENSAJE ${s?.avisoHora ?: ""}"
+                tvChica.setTextColor(getColor(R.color.tft_ok))
+                tvGrande.text = if (conectado) "EN ESPERA" else "SIN CONEXION"
+                tvGrande.setTextColor(getColor(R.color.tft_texto))
+                tvMedia.text = s?.aviso
             }
             else -> {
+                tvChica.setTextColor(getColor(R.color.tft_tenue))
                 tvChica.text = nombre()
                 tvGrande.text = if (conectado) "EN ESPERA" else "SIN CONEXION"
                 tvGrande.setTextColor(getColor(R.color.tft_texto))
@@ -254,9 +266,10 @@ class MainActivity : Activity(), AlertaService.Oyente {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             lista += Manifest.permission.BLUETOOTH_SCAN
             lista += Manifest.permission.BLUETOOTH_CONNECT
-        } else {
-            lista += Manifest.permission.ACCESS_FINE_LOCATION
         }
+        // Ubicacion: para enviarla con la respuesta (y para Bluetooth en Android 11 o anterior)
+        lista += Manifest.permission.ACCESS_FINE_LOCATION
+        lista += Manifest.permission.ACCESS_COARSE_LOCATION
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             lista += Manifest.permission.POST_NOTIFICATIONS
         }
@@ -277,7 +290,18 @@ class MainActivity : Activity(), AlertaService.Oyente {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != 1) return
         val negados = permissions.filterIndexed { i, _ -> grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED }
-        val bluetoothNegado = negados.any { it != Manifest.permission.POST_NOTIFICATIONS }
+        val opcionales = mutableSetOf(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Desde Android 12 la ubicacion no es necesaria para Bluetooth: si la niegan, se responde sin ella
+            opcionales += Manifest.permission.ACCESS_FINE_LOCATION
+            opcionales += Manifest.permission.ACCESS_COARSE_LOCATION
+        } else {
+            // En Android 11 o anterior basta con una de las dos
+            if (Manifest.permission.ACCESS_FINE_LOCATION in negados &&
+                Manifest.permission.ACCESS_COARSE_LOCATION !in negados
+            ) opcionales += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        val bluetoothNegado = negados.any { it !in opcionales }
         if (bluetoothNegado) {
             tvEstado.text = "Sin permiso de Bluetooth la app no puede conectarse. Actívalo en Ajustes > Apps > T114 Alerta."
             accionPendiente = null

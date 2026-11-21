@@ -66,6 +66,21 @@ class Alarma(private val ctx: Context) {
         }
     }
 
+    /** Aviso breve para confirmaciones y mensajes: dos pitidos y una vibracion. */
+    fun avisoCorto() {
+        if (sonando) return
+        try {
+            val t = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
+            t.startTone(ToneGenerator.TONE_PROP_BEEP2, 400)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ t.release() }, 800)
+        } catch (_: Exception) {
+        }
+        try {
+            vibrador?.vibrate(VibrationEffect.createOneShot(300, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) {
+        }
+    }
+
     fun detener() {
         reproductor?.let {
             try {

@@ -25,6 +25,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.net.wifi.WifiManager
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -57,6 +58,7 @@ class AlertaService : Service() {
         private const val CANAL_ALERTAS = "alertas"
         private const val NOTIF_SERVICIO = 1
         private const val NOTIF_ALERTA = 2
+        private const val NOTIF_MENSAJE = 3
     }
 
     interface Oyente {
@@ -82,7 +84,14 @@ class AlertaService : Service() {
     val alarmaSonando: Boolean get() = alarma.sonando
 
     private var nombre = "Android"
-    private var ultimoN: String? = null
+    var aviso: String? = null          // confirmacion o mensaje recibido del cerebro central
+        private set
+    var avisoHora: String? = null
+        private set
+    var ubicacionEnviada: String? = null
+        private set
+    private var ultimoN = -1
+    private lateinit var ubicacion: Ubicacion
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var alarma: Alarma
@@ -104,6 +113,9 @@ class AlertaService : Service() {
     // ---------------- Wi-Fi ----------------
     @Volatile private var hiloWifi: Thread? = null
     private var ipPc = ""
+    // Mantienen despiertos el procesador y el Wi-Fi con la pantalla apagada
+    private var candadoCpu: PowerManager.WakeLock? = null
+    private var candadoWifi: WifiManager.WifiLock? = null
 
     private val latido = object : Runnable {
         override fun run() {
@@ -115,6 +127,7 @@ class AlertaService : Service() {
     override fun onCreate() {
         super.onCreate()
         alarma = Alarma(this)
+        ubicacion = Ubicacion(this)
         crearCanales()
     }
 
@@ -168,13 +181,45 @@ class AlertaService : Service() {
         cancelarNotificacionAlerta()
         avisarCambio()
         if (alerta.optBoolean("local")) return
-        enviarJson(
-            JSONObject()
-                .put("t", "estado")
-                .put("v", valor)
-                .put("id", alerta.optString("id"))
-                .put("nombre", nombre)
-        )
+        val idAlerta = alerta.optString("id")
+        val reporte = JSONObject()
+            .put("t", "estado")
+            .put("v", valor)
+            .put("id", idAlerta)
+            .put("nombre", nombre)
+        // 1) Se envia ya, con la ultima ubicacion conocida (no hay que esperar al GPS)
+        val ultima = ubicacion.ultimaConocida()
+        if (ultima != null) {
+            ponerUbicacion(reporte, ultima)
+            reporte.put("edad", Ubicacion.edadSegundos(ultima))
+            ubicacionEnviada = "±${ultima.accuracy.toInt()} m"
+        } else {
+            ubicacionEnviada = if (ubicacion.tienePermiso()) "buscando…" else "sin permiso de ubicación"
+        }
+        enviarJson(reporte)
+        avisarCambio()
+        // 2) Luego se manda una ubicacion fresca si llega en menos de 20 s
+        ubicacion.pedirActual(20) { fresca ->
+            if (fresca != null) {
+                val actualizacion = JSONObject()
+                    .put("t", "ubicacion")
+                    .put("id", idAlerta)
+                    .put("nombre", nombre)
+                ponerUbicacion(actualizacion, fresca)
+                enviarJson(actualizacion)
+                ubicacionEnviada = "±${fresca.accuracy.toInt()} m"
+            } else if (ultima == null) {
+                ubicacionEnviada = "no disponible"
+            }
+            avisarCambio()
+        }
+    }
+
+    private fun ponerUbicacion(json: JSONObject, loc: android.location.Location) {
+        // 5 decimales = ~1 m; mantiene el mensaje corto para la radio
+        json.put("lat", Math.round(loc.latitude * 100000) / 100000.0)
+        json.put("lon", Math.round(loc.longitude * 100000) / 100000.0)
+        json.put("prec", loc.accuracy.toInt())
     }
 
     fun silenciar() {
@@ -203,14 +248,39 @@ class AlertaService : Service() {
     private fun recibir(msg: JSONObject?, inicial: Boolean) {
         if (msg == null) return
         main.post {
-            val n = msg.opt("n")?.toString()
-            if (n == ultimoN) return@post
-            ultimoN = n
-            if (inicial) return@post            // no sonar por una alerta vieja al conectar
-            val tipo = msg.optString("t")
-            if (tipo != "sismo" && tipo != "prueba") return@post
+            if (!msg.optBoolean("local")) {
+                val n = msg.optInt("n", -1)
+                if (inicial) {
+                    ultimoN = n                 // linea base al conectar (tambien si el PC se reinicio)
+                    return@post
+                }
+                if (n <= ultimoN) return@post
+                ultimoN = n
+            }
+            if (inicial) return@post            // no reaccionar a mensajes viejos al conectar
+            val para = msg.optString("para")
+            if (para.isNotEmpty() && !para.equals(nombre, ignoreCase = true)) return@post
+            when (msg.optString("t")) {
+                "sismo", "prueba" -> nuevaAlerta(msg)
+                "recibido", "mensaje" -> nuevoAviso(msg)
+            }
+        }
+    }
+
+    private fun nuevoAviso(msg: JSONObject) {
+        aviso = msg.optString("txt")
+        avisoHora = horaActual()
+        alarma.avisoCorto()
+        if (msg.optString("t") == "mensaje") mostrarNotificacionMensaje(aviso ?: "")
+        avisarCambio()
+    }
+
+    private fun nuevaAlerta(msg: JSONObject) {
+        run {
             alertaActiva = msg
             respuestaEnviada = null
+            aviso = null
+            ubicacionEnviada = null
             tomarWakeLock()
             alarma.iniciar()
             mostrarNotificacionAlerta(msg)
@@ -462,18 +532,32 @@ class AlertaService : Service() {
             return
         }
         cambiarEstado("Conectando por Wi-Fi con $ipPc…")
+        tomarCandadosWifi()
         val hilo = Thread {
             var primera = true
             var fallos = 0
             while (hiloWifi === Thread.currentThread()) {
                 try {
                     val nom = URLEncoder.encode(nombre, "UTF-8")
-                    val texto = http("GET", "http://$ipPc:8000/api/alerta?nombre=$nom", null)
+                    val desde = if (primera) 0 else ultimoN.coerceAtLeast(0)
+                    val texto = http("GET", "http://$ipPc:8000/api/alerta?desde=$desde&nombre=$nom", null)
                     if (primera) {
                         http("POST", "http://$ipPc:8000/api/respuesta",
                             JSONObject().put("t", "hola").put("nombre", nombre).toString())
                     }
-                    recibir(JSONObject(texto), primera)
+                    val resp = JSONObject(texto)
+                    val ultimoPc = resp.optInt("ultimo", 0)
+                    if (!primera && ultimoPc < ultimoN) {
+                        // El PC se reinicio y su contador volvio a empezar
+                        main.post { ultimoN = ultimoPc }
+                    }
+                    if (primera) {
+                        // Linea base: no reaccionar a lo que ya estaba en la bandeja
+                        recibir(JSONObject().put("t", "listo").put("n", resp.optInt("ultimo", 0)), true)
+                    } else {
+                        val lista = resp.optJSONArray("mensajes")
+                        if (lista != null) for (i in 0 until lista.length()) recibir(lista.optJSONObject(i), false)
+                    }
                     if (primera || !conectado) {
                         conectado = true
                         cambiarEstado("Wi-Fi: conectado al PC ($ipPc)")
@@ -539,6 +623,7 @@ class AlertaService : Service() {
 
     private fun detenerConexiones() {
         modo = null
+        ultimoN = -1
         conectado = false
         detenerEscaneo()
         main.removeCallbacks(latido)
@@ -556,6 +641,28 @@ class AlertaService : Service() {
         caracResp = null
         hiloWifi?.interrupt()
         hiloWifi = null
+        liberarCandadosWifi()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun tomarCandadosWifi() {
+        liberarCandadosWifi()
+        try {
+            candadoCpu = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "t114:wifi")
+                .also { it.acquire() }
+            candadoWifi = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "t114:wifi")
+                .also { it.acquire() }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun liberarCandadosWifi() {
+        candadoCpu?.let { if (it.isHeld) it.release() }
+        candadoCpu = null
+        candadoWifi?.let { if (it.isHeld) it.release() }
+        candadoWifi = null
     }
 
     // =========================================================
@@ -602,7 +709,9 @@ class AlertaService : Service() {
         val n = notificacionServicio()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_SERVICIO, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                var tipos = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                if (ubicacion.tienePermiso()) tipos = tipos or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                startForeground(NOTIF_SERVICIO, n, tipos)
             } else {
                 startForeground(NOTIF_SERVICIO, n)
             }
@@ -628,6 +737,22 @@ class AlertaService : Service() {
             .build()
         try {
             getSystemService(NotificationManager::class.java).notify(NOTIF_ALERTA, n)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun mostrarNotificacionMensaje(texto: String) {
+        val n = Notification.Builder(this, CANAL_ALERTAS)
+            .setSmallIcon(R.drawable.ic_notif)
+            .setContentTitle("Mensaje del cerebro central")
+            .setContentText(texto)
+            .setStyle(Notification.BigTextStyle().bigText(texto))
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(abrirApp())
+            .setAutoCancel(true)
+            .build()
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_MENSAJE, n)
         } catch (_: SecurityException) {
         }
     }
