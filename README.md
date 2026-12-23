@@ -5,11 +5,11 @@ Android app prototype that receives earthquake alerts and lets people report if 
 The phone acts as a simulated T114 device. It listens to a central program on a PC through Bluetooth, or Wi-Fi as a backup.
 
 ```mermaid
-flowchart LR
-  A[Central program on the PC] -- alert: magnitude, distance, time --> B[Android app]
-  B -- siren, vibration, full screen --> C[Person]
-  C -- I am fine / I need help --> B
-  B -- answer + location --> A
+flowchart TB
+  A[Central program on the PC] -->|alert| B[Android app]
+  B -->|siren and full screen| C[Person]
+  C -->|I am fine or I need help| D[Answer with location]
+  D -->|sent back| A
 ```
 
 ## What it does
